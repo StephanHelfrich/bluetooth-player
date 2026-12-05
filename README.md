@@ -2,6 +2,8 @@
 
 Schneidet die Audiowiedergabe des Geräts mit (auch während sie über Bluetooth läuft) und speichert sie als WAV (44,1 kHz, Stereo, 16 bit) unter **Musik/BtRecorder**.
 
+Eine Python-Version für Linux liegt in [`linux/`](linux/README.md).
+
 ## Song-Infos
 Die App zeigt Cover, Titel, Interpret, Album und Quelle des gerade laufenden Songs (Spotify und jeder andere Player). Dafür beim ersten Start auf „Song-Infos erlauben“ tippen und BT Recorder den *Benachrichtigungszugriff* geben – nur darüber gibt Android die Mediensitzungen anderer Apps frei.
 Der Song, der beim Start der Aufnahme läuft, bestimmt den Dateinamen („Interpret - Titel (Datum).wav“) und wird als Titel/Interpret/Album in die WAV-Datei geschrieben.
