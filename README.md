@@ -1,23 +1,50 @@
-# BT Recorder
+# BT Recorder (Linux)
 
-Schneidet die Audiowiedergabe des Geräts mit (auch während sie über Bluetooth läuft) und speichert sie als WAV (44,1 kHz, Stereo, 16 bit) unter **Musik/BtRecorder**.
+Schneidet die Audiowiedergabe des Rechners mit (auch während sie über Bluetooth läuft), liest Titel, Interpret, Album und Cover des laufenden Players und speichert die Aufnahme mit diesen Tags unter **~/Musik/BtRecorder**.
 
-Eine Python-Version für Linux liegt in [`linux/`](linux/README.md).
+## Funktionsweise
+- **Ton:** Monitor-Quelle von PulseAudio/PipeWire, aufgenommen mit `parec`.
+- **Song-Infos:** MPRIS über D-Bus, gelesen mit `playerctl` (Spotify, VLC, Rhythmbox, Browser, …).
+- **Speichern:** WAV mit `LIST/INFO`-Chunk oder FLAC/MP3 mit Tags und eingebettetem Cover (`ffmpeg`).
 
-## Song-Infos
-Die App zeigt Cover, Titel, Interpret, Album und Quelle des gerade laufenden Songs (Spotify und jeder andere Player). Dafür beim ersten Start auf „Song-Infos erlauben“ tippen und BT Recorder den *Benachrichtigungszugriff* geben – nur darüber gibt Android die Mediensitzungen anderer Apps frei.
-Der Song, der beim Start der Aufnahme läuft, bestimmt den Dateinamen („Interpret - Titel (Datum).wav“) und wird als Titel/Interpret/Album in die WAV-Datei geschrieben.
+## Installation
 
-## Bauen
-1. Ordner in Android Studio öffnen (File → Open), Gradle-Sync abwarten.
-2. Handy per USB anschließen (USB-Debugging an) → Run.
+```bash
+# Debian/Ubuntu
+sudo apt install pulseaudio-utils playerctl ffmpeg python3-tk python3-pil python3-pil.imagetk
+# Fedora
+sudo dnf install pulseaudio-utils playerctl ffmpeg python3-tkinter python3-pillow-tk
+# Arch
+sudo pacman -S libpulse playerctl ffmpeg tk python-pillow
+```
 
-Voraussetzung: Android 10 oder neuer.
+`parec` läuft auch auf Systemen mit PipeWire, solange `pipewire-pulse` aktiv ist (bei aktuellen Distributionen Standard). Ohne `playerctl` wird ohne Song-Infos aufgenommen, ohne `ffmpeg` geht nur `-f wav`, ohne Pillow zeigt die Oberfläche kein JPEG-Cover.
 
 ## Bedienung
-"Aufnahme starten" → Berechtigungen erlauben → System-Dialog zur Bildschirm-/Audiofreigabe bestätigen (bei Android 14+ "Gesamten Bildschirm" wählen). Musik abspielen. Stoppen über den Button oder die Benachrichtigung.
 
-## Einschränkungen (vom System vorgegeben)
-- Nur Medien-, Spiel- und unbekannte Audiotypen; Anrufe und Systemtöne nicht.
-- Apps können das Mitschneiden verbieten (z. B. viele Streaming-Apps mit DRM) – dann ist die Aufnahme still.
-- Die Freigabe muss bei jeder Aufnahme neu bestätigt werden.
+```bash
+python3 btrecorder.py            # Oberfläche
+python3 btrecorder.py --cli -s   # ohne Oberfläche, eine Datei pro Song, Strg+C beendet
+```
+
+| Option | Bedeutung |
+|---|---|
+| `-f wav\|flac\|mp3` | Dateiformat (Standard: flac) |
+| `-s`, `--split` | bei jedem Titelwechsel eine neue Datei beginnen |
+| `--only-playing` | nichts aufnehmen, solange der Player pausiert ist |
+| `--min-seconds N` | kürzere Dateien verwerfen (Standard: 3) |
+| `-p spotify` | nur diesen Player verfolgen (`playerctl -l` listet alle) |
+| `-o ORDNER` | Zielordner |
+| `-d QUELLE` | andere Quelle statt Monitor der Standardausgabe (`pactl list short sources`) |
+| `--monitor-stream INDEX` | nur einen einzelnen Wiedergabestrom aufnehmen, z. B. nur Spotify ohne Systemtöne (`pactl list short sink-inputs`) |
+
+Dateiname wie bei der App: „Interpret - Titel (Datum).flac“.
+
+## Bluetooth
+- **Rechner spielt auf Bluetooth-Kopfhörer/-Lautsprecher:** funktioniert ohne weiteres, aufgenommen wird der Monitor der aktiven Ausgabe.
+- **Handy streamt per Bluetooth auf den Rechner (A2DP-Empfänger):** der Ton läuft über die normale Ausgabe und wird ebenso aufgenommen. Damit auch die Song-Infos des Handys ankommen, `mpris-proxy` (gehört zu BlueZ) starten; dann erscheint das Handy als MPRIS-Player für `playerctl`.
+
+## Einschränkungen
+- Der Titelwechsel wird über D-Bus gemeldet und kommt einige zehn bis hundert Millisekunden versetzt an; beim Aufteilen können Anfang oder Ende eines Songs daher minimal in der Nachbardatei landen.
+- Verfolgt `playerctl` mehrere Player gleichzeitig, wird der zuerst gefundene verwendet. Mit `-p` lässt sich das festlegen.
+- Ohne `--monitor-stream` landen auch Benachrichtigungs- und Systemtöne in der Aufnahme.
