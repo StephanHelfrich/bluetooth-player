@@ -16,6 +16,8 @@ Optional: tkinter (Oberfläche), Pillow (Cover in der Oberfläche).
 from __future__ import annotations
 
 import argparse
+import atexit
+import json
 import os
 import queue
 import re
@@ -140,6 +142,176 @@ class NowPlaying:
                         self.log(f"Fehler bei Titelwechsel: {e}")
 
 
+# ---- Nur bestimmte Apps aufnehmen (PipeWire) --------------------------------
+
+def pw_objects() -> list[dict]:
+    """Aktueller PipeWire-Graph als Liste von Objekten (pw-dump)."""
+    out = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5, check=True).stdout
+    return json.loads(out or "[]")
+
+
+def stream_names(props: dict) -> list[str]:
+    """Namen, unter denen ein Wiedergabestrom gefunden werden kann."""
+    keys = ("application.name", "application.process.binary", "node.name", "application.id")
+    return [str(props[k]) for k in keys if props.get(k)]
+
+
+def output_streams(objs: list[dict]) -> list[tuple[int, dict]]:
+    return [(o["id"], o.get("info", {}).get("props", {})) for o in objs
+            if o.get("type") == "PipeWire:Interface:Node"
+            and o.get("info", {}).get("props", {}).get("media.class") == "Stream/Output/Audio"]
+
+
+def list_apps() -> int:
+    """Gibt aus, welche Apps gerade einen Wiedergabestrom haben (für --app)."""
+    for tool in ("pw-dump",):
+        if not shutil.which(tool):
+            print(f"{tool} nicht gefunden – PipeWire wird benötigt.", file=sys.stderr)
+            return 1
+    streams = output_streams(pw_objects())
+    if not streams:
+        print("Gerade gibt keine App Ton aus. Starte die Wiedergabe und versuche es erneut.")
+        return 0
+    for _, props in streams:
+        app = props.get("application.name", "?")
+        binary = props.get("application.process.binary", "")
+        media = props.get("media.name", "")
+        print(f"{app:30} Programm: {binary:20} {media}")
+    print("\nFür --app genügt ein Teil eines dieser Namen, z. B. --app spotify.")
+    return 0
+
+
+class AppCapture:
+    """
+    Nimmt nur den Ton bestimmter Apps auf.
+
+    Legt ein virtuelles Ausgabegerät an und verbindet die Wiedergabeströme
+    der gewählten Apps per pw-link *zusätzlich* damit. Die normale Ausgabe
+    (Lautsprecher, Bluetooth) bleibt unverändert; aufgenommen wird der
+    Monitor des virtuellen Geräts.
+    """
+
+    SINK = "btrecorder_capture"
+
+    def __init__(self, apps: list[str], log: Log):
+        self.apps = [a.lower() for a in apps]
+        self.log = log
+        self.monitor = f"{self.SINK}.monitor"
+        self._module: Optional[str] = None
+        self._running = False
+        self._linked_nodes: set[int] = set()
+        self._thread: Optional[threading.Thread] = None
+
+    def matches(self, props: dict) -> bool:
+        names = [n.lower() for n in stream_names(props)]
+        return any(a in n for a in self.apps for n in names)
+
+    def start(self) -> None:
+        if self._running:
+            return
+        missing = [t for t in ("pactl", "pw-dump", "pw-link") if not shutil.which(t)]
+        if missing:
+            raise RuntimeError(f"Für --app wird PipeWire benötigt ({', '.join(missing)} nicht gefunden).")
+        self._unload_leftovers()
+        default = self._pactl("get-default-sink").strip()
+        self._module = self._pactl(
+            "load-module", "module-null-sink", f"sink_name={self.SINK}",
+            "sink_properties=device.description=BtRecorder").strip()
+        # Das virtuelle Gerät darf nicht zur Standardausgabe werden.
+        if default and self._pactl("get-default-sink").strip() != default:
+            self._pactl("set-default-sink", default)
+        atexit.register(self.stop)
+        self._running = True
+        self._linked_nodes.clear()
+        self._sync()
+        if not self._linked_nodes:
+            self.log(f"Warte auf Ton von: {', '.join(self.apps)}")
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._running = False
+        if self._module:
+            try:
+                self._pactl("unload-module", self._module)  # entfernt auch alle Verbindungen
+            except Exception:
+                pass
+            self._module = None
+
+    def _pactl(self, *args: str) -> str:
+        return subprocess.run(["pactl", *args], capture_output=True, text=True,
+                              timeout=5, check=True).stdout
+
+    def _unload_leftovers(self) -> None:
+        """Entfernt ein virtuelles Gerät, das ein abgestürzter Lauf hinterlassen hat."""
+        try:
+            for line in self._pactl("list", "short", "modules").splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 3 and parts[1] == "module-null-sink" and f"sink_name={self.SINK}" in parts[2]:
+                    self._pactl("unload-module", parts[0])
+        except Exception:
+            pass
+
+    def _loop(self) -> None:
+        while self._running:
+            time.sleep(1)
+            try:
+                self._sync()
+            except Exception as e:
+                self.log(f"App-Auswahl: {e}")
+
+    def _sync(self) -> None:
+        """Verbindet neu aufgetauchte Ströme der gewählten Apps mit dem virtuellen Gerät."""
+        objs = pw_objects()
+        ports = [o for o in objs if o.get("type") == "PipeWire:Interface:Port"]
+        links = {(o.get("info", {}).get("output-port-id"), o.get("info", {}).get("input-port-id"))
+                 for o in objs if o.get("type") == "PipeWire:Interface:Link"}
+        sink_id = next((o["id"] for o in objs if o.get("type") == "PipeWire:Interface:Node"
+                        and o.get("info", {}).get("props", {}).get("node.name") == self.SINK), None)
+        if sink_id is None:
+            return
+
+        def node_ports(nid: int, direction: str) -> dict[str, int]:
+            res = {}
+            for o in ports:
+                info = o.get("info", {})
+                props = info.get("props", {})
+                if str(props.get("node.id")) == str(nid) and info.get("direction") == direction \
+                        and not props.get("port.monitor"):
+                    res[str(props.get("audio.channel", "")).upper()] = o["id"]
+            return res
+
+        sink_in = node_ports(sink_id, "input")
+        if not sink_in:
+            return
+        alive = set()
+        for nid, props in output_streams(objs):
+            if not self.matches(props):
+                continue
+            alive.add(nid)
+            for ch, port in node_ports(nid, "output").items():
+                for target in self._targets(ch, sink_in):
+                    if (port, target) not in links:
+                        subprocess.run(["pw-link", str(port), str(target)],
+                                       capture_output=True, timeout=5)
+            if nid not in self._linked_nodes:
+                self._linked_nodes.add(nid)
+                self.log(f"Aufnahme von: {props.get('application.name') or props.get('node.name')}")
+        self._linked_nodes &= alive
+
+    @staticmethod
+    def _targets(ch: str, sink_in: dict[str, int]) -> list[int]:
+        """Ordnet einen App-Kanal den Stereo-Eingängen des virtuellen Geräts zu."""
+        if ch in sink_in:
+            return [sink_in[ch]]
+        left, right = sink_in.get("FL"), sink_in.get("FR")
+        if ch.endswith("L") and left is not None:
+            return [left]
+        if ch.endswith("R") and right is not None:
+            return [right]
+        return [p for p in (left, right) if p is not None]  # Mono, Mitte, unbekannt
+
+
 # ---- Aufnahme ---------------------------------------------------------------
 
 class Segment:
@@ -190,8 +362,10 @@ class Recorder:
     def __init__(self, outdir: Path, fmt: str, split: bool, only_playing: bool,
                  min_seconds: float, device: str, monitor_stream: Optional[int],
                  now_playing: NowPlaying, log: Log,
-                 incomplete: str = "keep", tolerance: float = 2.0):
+                 incomplete: str = "keep", tolerance: float = 2.0,
+                 capture: Optional[AppCapture] = None):
         self.outdir = outdir
+        self.capture = capture
         self.incomplete = incomplete
         self.tolerance = tolerance
         self.fmt = fmt
@@ -222,13 +396,21 @@ class Recorder:
             raise RuntimeError(f"Für {self.fmt.upper()} wird ffmpeg benötigt.")
         self.outdir.mkdir(parents=True, exist_ok=True)
         self.tmpdir.mkdir(exist_ok=True)
+        device = self.device
+        if self.capture:
+            try:
+                self.capture.start()
+            except subprocess.CalledProcessError as e:
+                raise RuntimeError(f"Virtuelles Gerät konnte nicht angelegt werden: "
+                                   f"{(e.stderr or '').strip() or e}") from e
+            device = self.capture.monitor
 
         cmd = ["parec", "--raw", "--format=s16le", f"--rate={RATE}",
                f"--channels={CHANNELS}", "--latency-msec=50"]
         if self.monitor_stream is not None:
             cmd.append(f"--monitor-stream={self.monitor_stream}")
         else:
-            cmd += ["-d", self.device]
+            cmd += ["-d", device]
         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
         with self._lock:
@@ -249,6 +431,8 @@ class Recorder:
             self._proc.terminate()
         if self._pump_thread:
             self._pump_thread.join(2)
+        if self.capture:
+            self.capture.stop()
         with self._lock:
             seg, self._seg = self._seg, None
         if seg:
@@ -520,6 +704,8 @@ def run_gui(rec: Recorder, np: NowPlaying, events: "queue.Queue") -> None:
     button = tk.Button(frame, width=20)
     button.pack()
     tk.Label(frame, text=f"Ziel: {rec.outdir}", fg="#888").pack(pady=(8, 0))
+    if rec.capture:
+        tk.Label(frame, text=f"Nur: {', '.join(rec.capture.apps)}", fg="#888").pack()
 
     state = {"art_url": None, "img": None}
 
@@ -634,17 +820,31 @@ def main() -> int:
                     help="Pulse/PipeWire-Quelle (Standard: Monitor der Standardausgabe)")
     ap.add_argument("--monitor-stream", type=int, metavar="INDEX",
                     help="nur einen einzelnen Wiedergabestrom aufnehmen (pactl list short sink-inputs)")
+    ap.add_argument("-a", "--app", action="append", metavar="NAME",
+                    help="nur den Ton dieser App aufnehmen, mehrfach angebbar, z. B. "
+                         "--app spotify --app audacity (braucht PipeWire)")
+    ap.add_argument("--list-apps", action="store_true",
+                    help="Apps anzeigen, die gerade Ton ausgeben, und beenden")
     ap.add_argument("--cli", action="store_true", help="ohne Oberfläche, sofort aufnehmen")
     args = ap.parse_args()
+
+    if args.list_apps:
+        return list_apps()
+    if args.app and (args.monitor_stream is not None or args.device != ap.get_default("device")):
+        ap.error("--app lässt sich nicht mit --device oder --monitor-stream kombinieren")
+    if args.app and not args.player:
+        # Song-Infos nur von den gewählten Apps (Apps ohne MPRIS werden ignoriert)
+        args.player = ",".join(a.lower() for a in args.app)
 
     events: "queue.Queue" = queue.Queue()
     use_gui = not args.cli and has_gui()
     log: Log = (lambda m: events.put(("log", m))) if use_gui else (lambda m: print(m, flush=True))
 
     np = NowPlaying(args.player, log)
+    capture = AppCapture(args.app, log) if args.app else None
     rec = Recorder(args.outdir.expanduser(), args.format, args.split, args.only_playing,
                    args.min_seconds, args.device, args.monitor_stream, np, log,
-                   args.incomplete, args.tolerance)
+                   args.incomplete, args.tolerance, capture)
 
     if use_gui:
         np.listeners.append(lambda t: events.put(("track", t)))

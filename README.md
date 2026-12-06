@@ -50,9 +50,26 @@ Unvollständige Songs werden standardmäßig verworfen. Mit `--incomplete keep` 
 | `-p spotify` | nur diesen Player verfolgen (`playerctl -l` listet alle) |
 | `-o ORDNER` | Zielordner (hat Vorrang vor `BTRECORDER_OUTDIR`) |
 | `-d QUELLE` | andere Quelle statt Monitor der Standardausgabe (`pactl list short sources`) |
+| `-a NAME`, `--app NAME` | nur den Ton dieser App aufnehmen, mehrfach angebbar (siehe unten) |
+| `--list-apps` | Apps anzeigen, die gerade Ton ausgeben |
 | `--monitor-stream INDEX` | nur einen einzelnen Wiedergabestrom aufnehmen, z. B. nur Spotify ohne Systemtöne (`pactl list short sink-inputs`) |
 
 Dateiname: „Interpret - Album - Titel.flac“. Fehlt eine Angabe, entfällt sie. Gibt es die Datei schon, wird eine Nummer angehängt („… 2.flac“). Ohne Song-Infos heißt die Datei „BT_Datum_Uhrzeit.flac“.
+
+## Nur bestimmte Apps aufnehmen
+
+```bash
+python3 btrecorder.py --list-apps                      # welche Apps geben gerade Ton aus?
+python3 btrecorder.py --app spotify --app audacity     # nur diese beiden aufnehmen
+```
+
+Aufgenommen wird dann nur der Ton der gewählten Apps; Systemtöne, Browser oder Messenger bleiben draußen. Gesucht wird ohne Rücksicht auf Groß-/Kleinschreibung in App-Name und Programmname, ein Teil des Namens genügt. Audacity heißt in PipeWire z. B. „ALSA plug-in [audacity]“ und wird über `--app audacity` trotzdem gefunden.
+
+So funktioniert es: Beim Start wird ein virtuelles Ausgabegerät „BtRecorder“ angelegt. Die Wiedergabeströme der gewählten Apps werden per `pw-link` zusätzlich damit verbunden, auch solche, die erst später auftauchen. Die normale Ausgabe auf Lautsprecher oder Bluetooth-Kopfhörer bleibt unverändert, du hörst also alles wie gewohnt. Beim Beenden wird das Gerät wieder entfernt.
+
+- Braucht PipeWire (`pactl info` zeigt „PulseAudio (on PipeWire …)“) mit `pw-dump` und `pw-link` (Paket `pipewire-bin` bzw. `pipewire`).
+- Song-Infos werden mit `--app` automatisch nur von den gewählten Apps gelesen (sofern `-p` nicht gesetzt ist). Apps ohne MPRIS wie Audacity liefern keine Song-Infos; deren Ton landet in der Datei des gerade laufenden Songs bzw. ohne Song-Infos in „BT_Datum_Uhrzeit“.
+- Lässt sich nicht mit `-d` oder `--monitor-stream` kombinieren.
 
 ## Zielordner
 
@@ -75,4 +92,4 @@ python3 btrecorder.py
 - Der Titelwechsel wird über D-Bus gemeldet und kommt einige zehn bis hundert Millisekunden versetzt an; beim Aufteilen können Anfang oder Ende eines Songs daher minimal in der Nachbardatei landen.
 - Die Längenprüfung braucht einen Player, der `mpris:length` meldet (Spotify, VLC, Rhythmbox u. a.; manche Browser-Player nicht). Ohne Songlänge wird nicht geprüft. Spulen innerhalb eines Songs verfälscht die Prüfung, die Datei wird dann als unvollständig gemeldet.
 - Verfolgt `playerctl` mehrere Player gleichzeitig, wird der zuerst gefundene verwendet. Mit `-p` lässt sich das festlegen.
-- Ohne `--monitor-stream` landen auch Benachrichtigungs- und Systemtöne in der Aufnahme.
+- Ohne `--app` oder `--monitor-stream` landen auch Benachrichtigungs- und Systemtöne in der Aufnahme.
