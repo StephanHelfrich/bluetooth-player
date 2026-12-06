@@ -394,8 +394,12 @@ class Recorder:
             raise RuntimeError("parec nicht gefunden (Paket pulseaudio-utils installieren).")
         if self.fmt != "wav" and not shutil.which("ffmpeg"):
             raise RuntimeError(f"Für {self.fmt.upper()} wird ffmpeg benötigt.")
-        self.outdir.mkdir(parents=True, exist_ok=True)
-        self.tmpdir.mkdir(exist_ok=True)
+        try:
+            self.outdir.mkdir(parents=True, exist_ok=True)
+            self.tmpdir.mkdir(exist_ok=True)
+        except OSError as e:
+            raise RuntimeError(f"Zielordner {self.outdir} kann nicht angelegt werden: {e.strerror}. "
+                               "Pfad prüfen (Groß-/Kleinschreibung, Laufwerk eingehängt?).") from e
         device = self.device
         if self.capture:
             try:
@@ -795,7 +799,36 @@ def run_gui(rec: Recorder, np: NowPlaying, events: "queue.Queue") -> None:
 
 # ---- Einstieg ---------------------------------------------------------------
 
+def load_dotenv() -> list[Path]:
+    """
+    Liest KEY=VALUE-Zeilen aus .env im aktuellen Ordner und neben diesem Skript.
+    Bereits gesetzte Umgebungsvariablen haben Vorrang. Erlaubt sind Kommentare (#),
+    ein vorangestelltes "export", Leerzeichen um "=" und Anführungszeichen.
+    """
+    loaded = []
+    candidates = [Path.cwd() / ".env", Path(__file__).resolve().parent / ".env"]
+    for path in dict.fromkeys(c.resolve() for c in candidates):
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip().removeprefix("export ").strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            else:
+                value = value.split(" #", 1)[0].strip()  # Kommentar am Zeilenende
+            if key and key not in os.environ:
+                os.environ[key] = value
+        loaded.append(path)
+    return loaded
+
+
 def main() -> int:
+    load_dotenv()
     ap = argparse.ArgumentParser(description="Systemsound mit Song-Infos mitschneiden.")
     ap.add_argument("-o", "--outdir", type=Path, default=default_outdir(),
                     help=f"Zielordner (Standard: ${OUTDIR_ENV}, sonst ~/Musik/BtRecorder "
@@ -864,6 +897,7 @@ def main() -> int:
     except RuntimeError as e:
         print(e, file=sys.stderr)
         return 1
+    print(f"Zielordner: {rec.outdir}", flush=True)
     print("Strg+C beendet die Aufnahme und speichert.", flush=True)
     while not stop.wait(0.5):
         if not rec.running:

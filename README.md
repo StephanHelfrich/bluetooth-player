@@ -84,6 +84,14 @@ export BTRECORDER_OUTDIR=~/Aufnahmen/Musik   # z. B. in ~/.bashrc oder ~/.profil
 python3 btrecorder.py
 ```
 
+Alternativ liest das Programm eine Datei `.env` im aktuellen Ordner oder neben `btrecorder.py`:
+
+```
+BTRECORDER_OUTDIR="/media/stephan/Data/Music"
+```
+
+Eine in der Shell gesetzte Variable hat Vorrang vor der `.env`. Beim Start zeigt das Programm den verwendeten Zielordner an. Linux unterscheidet Groß- und Kleinschreibung: Externe Laufwerke liegen meist unter `/media/<benutzer>/…`, nicht unter `/Media/…`.
+
 ## Bluetooth
 - **Rechner spielt auf Bluetooth-Kopfhörer/-Lautsprecher:** funktioniert ohne weiteres, aufgenommen wird der Monitor der aktiven Ausgabe.
 - **Handy streamt per Bluetooth auf den Rechner (A2DP-Empfänger):** der Ton läuft über die normale Ausgabe und wird ebenso aufgenommen. Damit auch die Song-Infos des Handys ankommen, `mpris-proxy` (gehört zu BlueZ) starten; dann erscheint das Handy als MPRIS-Player für `playerctl`.
