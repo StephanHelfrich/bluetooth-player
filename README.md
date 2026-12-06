@@ -1,6 +1,6 @@
 # BT Recorder (Linux)
 
-Schneidet die Audiowiedergabe des Rechners mit (auch während sie über Bluetooth läuft), liest Titel, Interpret, Album und Cover des laufenden Players und speichert die Aufnahme mit diesen Tags unter **~/Musik/BtRecorder**.
+Schneidet die Audiowiedergabe des Rechners mit (auch während sie über Bluetooth läuft), liest Titel, Interpret, Album und Cover des laufenden Players und speichert die Aufnahme mit diesen Tags unter **~/Musik/BtRecorder** (änderbar, siehe [Zielordner](#zielordner)).
 
 ## Funktionsweise
 - **Ton:** Monitor-Quelle von PulseAudio/PipeWire, aufgenommen mit `parec`.
@@ -32,28 +32,40 @@ Wechselt der Titel, wird die laufende Aufnahme gespeichert und sofort eine neue 
 Nach dem Speichern wird die aufgenommene Dauer mit der Songlänge verglichen, die der Player über MPRIS meldet. Pausen werden dabei herausgerechnet. Im Log steht dann zum Beispiel:
 
 ```
-Gespeichert: ~/Musik/BtRecorder/AC_DC - T.N.T (20261205_214513).flac
+Gespeichert: ~/Musik/BtRecorder/AC_DC - High Voltage - T.N.T.flac
   ✓ vollständig (3:34 von 3:35)
-Gespeichert: ~/Musik/BtRecorder/Queen - Bohemian Rhapsody (20261205_214749).flac
-  ⚠ unvollständig, 1:12 von 5:55: Ende fehlt, zuletzt bei 1:12
+Verworfen: Queen - Bohemian Rhapsody, unvollständig, 1:12 von 5:55: Ende fehlt, zuletzt bei 1:12
 ```
 
-Mit `--incomplete move` landen unvollständige Songs im Unterordner `Unvollständig`, mit `--incomplete delete` werden sie verworfen.
+Unvollständige Songs werden standardmäßig verworfen. Mit `--incomplete keep` bleiben sie erhalten, mit `--incomplete move` landen sie im Unterordner `Unvollständig`.
 
 | Option | Bedeutung |
 |---|---|
 | `-f wav\|flac\|mp3` | Dateiformat (Standard: flac) |
 | `--no-split` | nicht pro Song aufteilen, alles in eine Datei aufnehmen |
 | `--only-playing` | nichts aufnehmen, solange der Player pausiert ist |
-| `--incomplete keep\|move\|delete` | Songs, deren Länge nicht passt: behalten (Standard), nach `Unvollständig/` verschieben oder verwerfen |
+| `--incomplete keep\|move\|delete` | Songs, deren Länge nicht passt: behalten, nach `Unvollständig/` verschieben oder verwerfen (Standard) |
 | `--tolerance N` | erlaubte Abweichung von der Songlänge in Sekunden (Standard: 2) |
 | `--min-seconds N` | kürzere Dateien verwerfen (Standard: 3) |
 | `-p spotify` | nur diesen Player verfolgen (`playerctl -l` listet alle) |
-| `-o ORDNER` | Zielordner |
+| `-o ORDNER` | Zielordner (hat Vorrang vor `BTRECORDER_OUTDIR`) |
 | `-d QUELLE` | andere Quelle statt Monitor der Standardausgabe (`pactl list short sources`) |
 | `--monitor-stream INDEX` | nur einen einzelnen Wiedergabestrom aufnehmen, z. B. nur Spotify ohne Systemtöne (`pactl list short sink-inputs`) |
 
-Dateiname: „Interpret - Titel (Datum).flac“.
+Dateiname: „Interpret - Album - Titel.flac“. Fehlt eine Angabe, entfällt sie. Gibt es die Datei schon, wird eine Nummer angehängt („… 2.flac“). Ohne Song-Infos heißt die Datei „BT_Datum_Uhrzeit.flac“.
+
+## Zielordner
+
+Der Zielordner wird in dieser Reihenfolge bestimmt:
+
+1. Option `-o ORDNER`
+2. Umgebungsvariable `BTRECORDER_OUTDIR`
+3. `BtRecorder` im Musikordner (`xdg-user-dir MUSIC`, sonst `~/Musik` bzw. `~/Music`)
+
+```bash
+export BTRECORDER_OUTDIR=~/Aufnahmen/Musik   # z. B. in ~/.bashrc oder ~/.profile
+python3 btrecorder.py
+```
 
 ## Bluetooth
 - **Rechner spielt auf Bluetooth-Kopfhörer/-Lautsprecher:** funktioniert ohne weiteres, aufgenommen wird der Monitor der aktiven Ausgabe.

@@ -40,6 +40,7 @@ SAMPWIDTH = 2  # 16 bit
 BYTES_PER_SEC = RATE * CHANNELS * SAMPWIDTH
 CHUNK = 4096   # ca. 23 ms, Vielfaches der Framegröße (4 Byte)
 SEP = "\x1f"   # Feldtrenner in der playerctl-Ausgabe
+OUTDIR_ENV = "BTRECORDER_OUTDIR"  # Umgebungsvariable für den Zielordner
 POLL = 0.5     # Sekunden zwischen zwei Abfragen der Abspielposition
 
 Log = Callable[[str], None]
@@ -376,8 +377,17 @@ def mmss(sec: float) -> str:
     return f"{sec // 60}:{sec % 60:02d}"
 
 
-def safe_name(s: str) -> str:
-    return re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", s).strip(" .")[:80]
+def safe_name(s: str, max_bytes: int = 200) -> str:
+    """Entfernt unzulässige Zeichen und kürzt auf max_bytes (UTF-8), Dateisysteme erlauben 255."""
+    s = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", s).strip(" .")
+    return s.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore").rstrip(" .")
+
+
+def file_label(t: Optional[Track]) -> Optional[str]:
+    """Dateiname ohne Endung: "Interpret - Album - Titel" (fehlende Teile entfallen)."""
+    if t is None or not (t.artist or t.title):
+        return None
+    return safe_name(" - ".join(x for x in (t.artist, t.album, t.title) if x)) or None
 
 
 def unique(path: Path) -> Path:
@@ -391,8 +401,7 @@ def unique(path: Path) -> Path:
 def save(seg: Segment, outdir: Path, fmt: str) -> Path:
     t = seg.track
     stamp = seg.started.strftime("%Y%m%d_%H%M%S")
-    label = safe_name(t.label) if t and t.label else None
-    name = f"{label}" if label else f"BT_{stamp}"
+    name = file_label(t) or f"BT_{stamp}"
     out = unique(outdir / f"{name}.{fmt}")
     tags = {"title": t.title, "artist": t.artist, "album": t.album} if t else {}
     tags = {k: v for k, v in tags.items() if v}
@@ -603,7 +612,8 @@ def run_gui(rec: Recorder, np: NowPlaying, events: "queue.Queue") -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Systemsound mit Song-Infos mitschneiden.")
     ap.add_argument("-o", "--outdir", type=Path, default=default_outdir(),
-                    help="Zielordner (Standard: ~/Musik/BtRecorder bzw. ~/Music/BtRecorder)")
+                    help=f"Zielordner (Standard: ${OUTDIR_ENV}, sonst ~/Musik/BtRecorder "
+                         "bzw. ~/Music/BtRecorder)")
     ap.add_argument("-f", "--format", choices=("wav", "flac", "mp3"), default="flac",
                     help="Dateiformat (Standard: flac; flac/mp3 brauchen ffmpeg)")
     ap.add_argument("--split", action=argparse.BooleanOptionalAction, default=True,
@@ -664,6 +674,9 @@ def main() -> int:
 
 
 def default_outdir() -> Path:
+    env = os.environ.get(OUTDIR_ENV, "").strip()
+    if env:
+        return Path(os.path.expandvars(env)).expanduser()
     try:
         music = subprocess.run(["xdg-user-dir", "MUSIC"], capture_output=True, text=True,
                                timeout=2).stdout.strip()
