@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.request
 import wave
 from dataclasses import dataclass
@@ -39,6 +40,7 @@ SAMPWIDTH = 2  # 16 bit
 BYTES_PER_SEC = RATE * CHANNELS * SAMPWIDTH
 CHUNK = 4096   # ca. 23 ms, Vielfaches der Framegröße (4 Byte)
 SEP = "\x1f"   # Feldtrenner in der playerctl-Ausgabe
+POLL = 0.5     # Sekunden zwischen zwei Abfragen der Abspielposition
 
 Log = Callable[[str], None]
 
@@ -53,6 +55,7 @@ class Track:
     title: Optional[str]
     album: Optional[str]
     art_url: Optional[str]
+    length: Optional[float] = None  # Songlänge in Sekunden (mpris:length)
 
     @property
     def playing(self) -> bool:
@@ -72,7 +75,7 @@ class Track:
 class NowPlaying:
     """Verfolgt den aktuellen Song über `playerctl --follow`."""
 
-    FIELDS = ("playerName", "status", "artist", "title", "album", "mpris:artUrl")
+    FIELDS = ("playerName", "status", "artist", "title", "album", "mpris:artUrl", "mpris:length")
 
     def __init__(self, player: Optional[str], log: Log):
         self.player = player
@@ -104,6 +107,19 @@ class NowPlaying:
         if self._proc and self._proc.poll() is None:
             self._proc.terminate()
 
+    def position(self, player: str) -> Optional[tuple[float, Optional[str], Optional[str]]]:
+        """Aktuelle Abspielposition (s) zusammen mit Interpret und Titel, aus einem Aufruf."""
+        fmt = SEP.join(("{{position}}", "{{artist}}", "{{title}}"))
+        try:
+            out = subprocess.run(["playerctl", "--player", player, "metadata", "--format", fmt],
+                                 capture_output=True, text=True, timeout=2).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        parts = out.rstrip("\n").split(SEP)
+        if len(parts) != 3 or not parts[0].isdigit():
+            return None
+        return int(parts[0]) / 1e6, parts[1].strip() or None, parts[2].strip() or None
+
     def _loop(self) -> None:
         assert self._proc and self._proc.stdout
         for line in self._proc.stdout:
@@ -111,8 +127,9 @@ class NowPlaying:
             if len(parts) != len(self.FIELDS) or not any(parts[2:5]):
                 track = None  # kein Player aktiv oder keine Metadaten
             else:
-                player, status, artist, title, album, art = (p.strip() or None for p in parts)
-                track = Track(player or "?", status or "", artist, title, album, art)
+                player, status, artist, title, album, art, length = (p.strip() or None for p in parts)
+                track = Track(player or "?", status or "", artist, title, album, art,
+                              int(length) / 1e6 if length and length.isdigit() and int(length) > 0 else None)
             if track != self.current:
                 self.current = track
                 for cb in list(self.listeners):
@@ -138,6 +155,12 @@ class Segment:
         self._w.setsampwidth(SAMPWIDTH)
         self._w.setframerate(RATE)
         self.bytes = 0
+        # Für die Längenprüfung:
+        self.start_pos: Optional[float] = None  # Songposition beim Aufnahmebeginn
+        self.last_pos: Optional[float] = None   # zuletzt gemessene Songposition
+        self.paused = 0.0                        # Summe der Pausen (s)
+        self.pause_since = time.monotonic() if track and not track.playing else None
+        self.mixed = False                       # enthält mehrere Songs (--no-split)
 
     def write(self, data: bytes) -> None:
         self._w.writeframesraw(data)
@@ -150,12 +173,26 @@ class Segment:
     def seconds(self) -> float:
         return self.bytes / BYTES_PER_SEC
 
+    def paused_total(self) -> float:
+        extra = time.monotonic() - self.pause_since if self.pause_since is not None else 0.0
+        return self.paused + extra
+
+    def set_playing(self, playing: bool) -> None:
+        if not playing and self.pause_since is None:
+            self.pause_since = time.monotonic()
+        elif playing and self.pause_since is not None:
+            self.paused += time.monotonic() - self.pause_since
+            self.pause_since = None
+
 
 class Recorder:
     def __init__(self, outdir: Path, fmt: str, split: bool, only_playing: bool,
                  min_seconds: float, device: str, monitor_stream: Optional[int],
-                 now_playing: NowPlaying, log: Log):
+                 now_playing: NowPlaying, log: Log,
+                 incomplete: str = "keep", tolerance: float = 2.0):
         self.outdir = outdir
+        self.incomplete = incomplete
+        self.tolerance = tolerance
         self.fmt = fmt
         self.split = split
         self.only_playing = only_playing
@@ -198,6 +235,8 @@ class Recorder:
             self.running = True
         self._pump_thread = threading.Thread(target=self._pump, daemon=True)
         self._pump_thread.start()
+        if self.np.available:
+            threading.Thread(target=self._watch, daemon=True).start()
         label = self.np.current.label if self.np.current else None
         self.log(f"Aufnahme läuft: {label}" if label else "Aufnahme läuft …")
 
@@ -240,6 +279,50 @@ class Recorder:
             self.log(f"Audioquelle beendet{': ' + err if err else ''}")
             threading.Thread(target=self.stop, daemon=True).start()
 
+    def _music_seconds(self, seg: Segment) -> float:
+        """Aufgenommene Dauer ohne mitgeschnittene Pausen."""
+        return seg.seconds - (0.0 if self.only_playing else seg.paused_total())
+
+    def _watch(self) -> None:
+        """Fragt regelmäßig die Abspielposition ab (für die Längenprüfung)."""
+        while self.running:
+            time.sleep(POLL)
+            seg = self._seg
+            t = seg.track if seg else None
+            if not t or not t.playing:
+                continue
+            q = self.np.position(t.player)
+            if not q or (q[1], q[2]) != (t.artist, t.title):
+                continue  # Titel hat inzwischen gewechselt
+            with self._lock:
+                if self._seg is not seg:
+                    continue
+                if seg.start_pos is None:
+                    seg.start_pos = max(0.0, q[0] - self._music_seconds(seg))
+                seg.last_pos = q[0]
+
+    def check(self, seg: Segment) -> tuple[Optional[bool], str]:
+        """Vergleicht die aufgenommene Dauer mit der Songlänge."""
+        t = seg.track
+        if seg.mixed or t is None:
+            return None, ""
+        if not t.length:
+            return None, "Songlänge unbekannt, keine Prüfung"
+        music = self._music_seconds(seg)
+        diff = music - t.length
+        if abs(diff) <= self.tolerance:
+            return True, f"vollständig ({mmss(music)} von {mmss(t.length)})"
+        reasons = []
+        if seg.start_pos is not None and seg.start_pos > self.tolerance:
+            reasons.append(f"Anfang fehlt, Aufnahme ab {mmss(seg.start_pos)}")
+        if seg.last_pos is not None and seg.last_pos < t.length - self.tolerance - POLL:
+            reasons.append(f"Ende fehlt, zuletzt bei {mmss(seg.last_pos)}")
+        if diff > 0:
+            reasons.append("länger als der Song (gespult oder Werbung?)")
+        if not reasons:
+            reasons.append("Länge weicht ab (gespult oder Aussetzer?)")
+        return False, f"unvollständig, {mmss(music)} von {mmss(t.length)}: " + "; ".join(reasons)
+
     def _on_track(self, t: Optional[Track]) -> None:
         old = None
         with self._lock:
@@ -248,11 +331,14 @@ class Recorder:
             seg = self._seg
             if seg.track is None and t is not None and t.label:
                 seg.track = t  # Aufnahme lief zunächst ohne Infos – nachträglich übernehmen
-            elif self.split and t is not None and t.label and seg.track is not None \
-                    and t.key != seg.track.key:
-                old, self._seg = seg, Segment(self.tmpdir, t)
+            elif t is not None and t.label and seg.track is not None and t.key != seg.track.key:
+                if self.split:
+                    old, self._seg = seg, Segment(self.tmpdir, t)
+                else:
+                    seg.mixed = True
             elif seg.track is not None and t is not None and t.key == seg.track.key:
-                seg.track = t  # z. B. Cover-URL nachgereicht
+                seg.set_playing(t.playing)
+                seg.track = t  # z. B. Status, Länge oder Cover-URL nachgereicht
         if old:
             self.log(f"Neuer Titel: {t.label}")
             th = threading.Thread(target=self._finalize, args=(old,), daemon=True)
@@ -266,9 +352,17 @@ class Recorder:
             if seg.seconds > 0:
                 self.log(f"Verworfen (nur {seg.seconds:.1f} s).")
             return
+        ok, verdict = self.check(seg)
+        if ok is False and self.incomplete == "delete":
+            self.log(f"Verworfen: {seg.track.label}, {verdict}")
+            seg.path.unlink(missing_ok=True)
+            return
+        target = self.outdir / "Unvollständig" if ok is False and self.incomplete == "move" else self.outdir
         try:
-            out = save(seg, self.outdir, self.fmt)
-            self.log(f"Gespeichert: {out}")
+            target.mkdir(parents=True, exist_ok=True)
+            out = save(seg, target, self.fmt)
+            mark = {True: "✓", False: "⚠"}.get(ok, "")
+            self.log(f"Gespeichert: {out}" + (f"\n  {mark} {verdict}" if verdict else ""))
         except Exception as e:
             self.log(f"Speichern fehlgeschlagen: {e}")
         finally:
@@ -276,6 +370,11 @@ class Recorder:
 
 
 # ---- Speichern --------------------------------------------------------------
+
+def mmss(sec: float) -> str:
+    sec = max(0, round(sec))
+    return f"{sec // 60}:{sec % 60:02d}"
+
 
 def safe_name(s: str) -> str:
     return re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", s).strip(" .")[:80]
@@ -507,10 +606,16 @@ def main() -> int:
                     help="Zielordner (Standard: ~/Musik/BtRecorder bzw. ~/Music/BtRecorder)")
     ap.add_argument("-f", "--format", choices=("wav", "flac", "mp3"), default="flac",
                     help="Dateiformat (Standard: flac; flac/mp3 brauchen ffmpeg)")
-    ap.add_argument("-s", "--split", action="store_true",
-                    help="bei jedem Titelwechsel eine neue Datei beginnen")
+    ap.add_argument("--split", action=argparse.BooleanOptionalAction, default=True,
+                    help="bei jedem Titelwechsel speichern und eine neue Datei beginnen "
+                         "(Standard: an; --no-split nimmt alles in eine Datei auf)")
     ap.add_argument("--only-playing", action="store_true",
                     help="nichts aufnehmen, solange der Player pausiert ist")
+    ap.add_argument("--incomplete", choices=("keep", "move", "delete"), default="keep",
+                    help="Songs, deren Länge nicht passt: behalten (Standard), in den "
+                         "Unterordner Unvollständig verschieben oder verwerfen")
+    ap.add_argument("--tolerance", type=float, default=2.0,
+                    help="erlaubte Abweichung von der Songlänge in Sekunden (Standard: 2)")
     ap.add_argument("--min-seconds", type=float, default=3.0,
                     help="kürzere Dateien verwerfen (Standard: 3)")
     ap.add_argument("-p", "--player",
@@ -528,7 +633,8 @@ def main() -> int:
 
     np = NowPlaying(args.player, log)
     rec = Recorder(args.outdir.expanduser(), args.format, args.split, args.only_playing,
-                   args.min_seconds, args.device, args.monitor_stream, np, log)
+                   args.min_seconds, args.device, args.monitor_stream, np, log,
+                   args.incomplete, args.tolerance)
 
     if use_gui:
         np.listeners.append(lambda t: events.put(("track", t)))
