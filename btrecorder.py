@@ -392,7 +392,7 @@ def save(seg: Segment, outdir: Path, fmt: str) -> Path:
     t = seg.track
     stamp = seg.started.strftime("%Y%m%d_%H%M%S")
     label = safe_name(t.label) if t and t.label else None
-    name = f"{label} ({stamp})" if label else f"BT_{stamp}"
+    name = f"{label}" if label else f"BT_{stamp}"
     out = unique(outdir / f"{name}.{fmt}")
     tags = {"title": t.title, "artist": t.artist, "album": t.album} if t else {}
     tags = {k: v for k, v in tags.items() if v}
@@ -611,9 +611,9 @@ def main() -> int:
                          "(Standard: an; --no-split nimmt alles in eine Datei auf)")
     ap.add_argument("--only-playing", action="store_true",
                     help="nichts aufnehmen, solange der Player pausiert ist")
-    ap.add_argument("--incomplete", choices=("keep", "move", "delete"), default="keep",
-                    help="Songs, deren Länge nicht passt: behalten (Standard), in den "
-                         "Unterordner Unvollständig verschieben oder verwerfen")
+    ap.add_argument("--incomplete", choices=("keep", "move", "delete"), default="delete",
+                    help="Songs, deren Länge nicht passt: behalten, in den "
+                         "Unterordner Unvollständig verschieben oder verwerfen (Standard)")
     ap.add_argument("--tolerance", type=float, default=2.0,
                     help="erlaubte Abweichung von der Songlänge in Sekunden (Standard: 2)")
     ap.add_argument("--min-seconds", type=float, default=3.0,
