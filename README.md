@@ -54,7 +54,7 @@ Unvollständige Songs werden standardmäßig verworfen. Mit `--incomplete keep` 
 | `--list-apps` | Apps anzeigen, die gerade Ton ausgeben |
 | `--monitor-stream INDEX` | nur einen einzelnen Wiedergabestrom aufnehmen, z. B. nur Spotify ohne Systemtöne (`pactl list short sink-inputs`) |
 
-Dateiname: „Interpret - Album - Titel.flac“. Fehlt eine Angabe, entfällt sie. Gibt es die Datei schon, wird eine Nummer angehängt („… 2.flac“). Ohne Song-Infos heißt die Datei „BT_Datum_Uhrzeit.flac“.
+Dateiname: „Interpret - Album - Titel.flac“. Fehlt eine Angabe, entfällt sie. Gibt es die Datei schon, wird sie durch eine vollständige Aufnahme ersetzt. Bei einer unvollständigen Aufnahme oder unbekannter Songlänge bleibt sie erhalten, und die neue Datei bekommt eine Nummer („… 2.flac“). Ohne Song-Infos heißt die Datei „BT_Datum_Uhrzeit.flac“.
 
 ## Nur bestimmte Apps aufnehmen
 

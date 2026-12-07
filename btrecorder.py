@@ -549,9 +549,12 @@ class Recorder:
         target = self.outdir / "Unvollständig" if ok is False and self.incomplete == "move" else self.outdir
         try:
             target.mkdir(parents=True, exist_ok=True)
-            out = save(seg, target, self.fmt)
+            # Eine vorhandene Datei gleichen Namens wird nur durch eine vollständige
+            # Aufnahme ersetzt; sonst wird eine Nummer angehängt.
+            out, replaced = save(seg, target, self.fmt, overwrite=ok is True)
             mark = {True: "✓", False: "⚠"}.get(ok, "")
-            self.log(f"Gespeichert: {out}" + (f"\n  {mark} {verdict}" if verdict else ""))
+            self.log(f"{'Ersetzt' if replaced else 'Gespeichert'}: {out}"
+                     + (f"\n  {mark} {verdict}" if verdict else ""))
         except Exception as e:
             self.log(f"Speichern fehlgeschlagen: {e}")
         finally:
@@ -586,33 +589,46 @@ def unique(path: Path) -> Path:
     return p
 
 
-def save(seg: Segment, outdir: Path, fmt: str) -> Path:
+def save(seg: Segment, outdir: Path, fmt: str, overwrite: bool = False) -> tuple[Path, bool]:
+    """
+    Speichert die Aufnahme. Mit overwrite=True wird eine vorhandene Datei gleichen
+    Namens ersetzt, sonst eine Nummer angehängt. Rückgabe: (Pfad, ersetzt?).
+    Die Datei wird erst unter einem temporären Namen geschrieben und dann in einem
+    Schritt umbenannt, damit eine vorhandene Datei bei einem Fehler erhalten bleibt.
+    """
     t = seg.track
     stamp = seg.started.strftime("%Y%m%d_%H%M%S")
     name = file_label(t) or f"BT_{stamp}"
-    out = unique(outdir / f"{name}.{fmt}")
+    out = outdir / f"{name}.{fmt}"
+    if not overwrite:
+        out = unique(out)
+    replaced = out.exists()
+    part = outdir / f".{name}.part.{fmt}"
     tags = {"title": t.title, "artist": t.artist, "album": t.album} if t else {}
     tags = {k: v for k, v in tags.items() if v}
 
-    if fmt == "wav":
-        append_info_chunk(seg.path, tags)
-        shutil.move(seg.path, out)
-        umask = os.umask(0); os.umask(umask)
-        os.chmod(out, 0o666 & ~umask)  # mkstemp legt Dateien mit 0600 an
-        return out
-
-    cover = fetch_cover(t.art_url) if t else None
     try:
-        try:
-            run_ffmpeg(seg.path, out, fmt, tags, cover)
-        except subprocess.CalledProcessError:
-            if not cover:
-                raise
-            run_ffmpeg(seg.path, out, fmt, tags, None)  # Cover-Format wird nicht unterstützt
+        if fmt == "wav":
+            append_info_chunk(seg.path, tags)
+            shutil.move(seg.path, part)
+            umask = os.umask(0); os.umask(umask)
+            os.chmod(part, 0o666 & ~umask)  # mkstemp legt Dateien mit 0600 an
+        else:
+            cover = fetch_cover(t.art_url) if t else None
+            try:
+                try:
+                    run_ffmpeg(seg.path, part, fmt, tags, cover)
+                except subprocess.CalledProcessError:
+                    if not cover:
+                        raise
+                    run_ffmpeg(seg.path, part, fmt, tags, None)  # Cover-Format nicht unterstützt
+            finally:
+                if cover:
+                    cover.unlink(missing_ok=True)
+        os.replace(part, out)
     finally:
-        if cover:
-            cover.unlink(missing_ok=True)
-    return out
+        part.unlink(missing_ok=True)
+    return out, replaced
 
 
 def run_ffmpeg(src: Path, out: Path, fmt: str, tags: dict, cover: Optional[Path]) -> None:
